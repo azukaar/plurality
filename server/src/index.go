@@ -40,6 +40,8 @@ func main() {
 
 	auth.Init()
 	startup.Run()
+	embedding := auth.GetConfig().Embedding
+	search.Configure(embedding.Model, embedding.Dimension, embedding.MaxDistance)
 	db.InitSQLite()
 	defer db.CloseAllUserDBs()
 	storage.Init()

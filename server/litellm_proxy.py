@@ -79,8 +79,29 @@ def load_config(config_path):
     return model_list
 
 
-def get_cost(model_name, prompt_tokens, completion_tokens):
-    """Compute cost using litellm's pricing database."""
+# Claude only caches a prompt where the request asks for it; the other providers
+# do it on their own. The system breakpoint covers the tools and system prompt and
+# survives compaction. The one on the last message covers the conversation so far,
+# for the next turn to read.
+_CLAUDE_CACHE_POINTS = [
+    {"location": "message", "role": "system"},
+    {"location": "message", "index": -1},
+]
+
+
+def cache_points(model_name):
+    """Return the cache breakpoints to request for a model, or None."""
+    if "claude" not in model_to_litellm.get(model_name, model_name).lower():
+        return None
+    return [dict(p) for p in _CLAUDE_CACHE_POINTS]
+
+
+def get_cost(model_name, prompt_tokens, completion_tokens, usage=None):
+    """Compute cost using litellm's pricing database.
+
+    usage is the provider's full usage block, if any. It says how many prompt
+    tokens were read from or written to the cache, which are priced differently.
+    """
     from litellm.utils import ModelResponse, Usage
 
     litellm_model = model_to_litellm.get(model_name, model_name)
@@ -89,11 +110,12 @@ def get_cost(model_name, prompt_tokens, completion_tokens):
         try:
             mock_response = ModelResponse()
             mock_response.model = try_model
-            mock_response.usage = Usage(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=prompt_tokens + completion_tokens,
-            )
+            mock_response.usage = Usage(**{
+                **(usage or {}),
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            })
             cost = litellm.completion_cost(completion_response=mock_response)
             return cost
         except Exception as e:
@@ -160,6 +182,9 @@ async def chat_completions(request: Request):
         kwargs["max_tokens"] = max_tokens
     if stream_options:
         kwargs["stream_options"] = stream_options
+    points = cache_points(model) if stream else None  # one-shot calls are never read back
+    if points:
+        kwargs["cache_control_injection_points"] = points
 
     if not stream:
         response = await router.acompletion(**kwargs)
@@ -167,7 +192,7 @@ async def chat_completions(request: Request):
 
         usage = result.get("usage", {})
         if usage:
-            cost = get_cost(model, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+            cost = get_cost(model, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0), usage)
             if cost is not None:
                 result["usage"]["response_cost"] = cost
 
@@ -194,7 +219,7 @@ async def chat_completions(request: Request):
             usage = chunk_dict.get("usage")
             if usage and (usage.get("prompt_tokens", 0) > 0 or usage.get("completion_tokens", 0) > 0):
                 got_usage = True
-                cost = get_cost(model, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+                cost = get_cost(model, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0), usage)
                 if cost is not None:
                     chunk_dict["usage"]["response_cost"] = cost
 

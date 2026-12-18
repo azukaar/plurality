@@ -23,7 +23,7 @@ Future<OpenIDResult> getOpenIDIdToken({
   // authorizationCode flow, so we set it on the flow and use fromFlow instead.
   // RFC 8252 §7.3 recommends 127.0.0.1 over localhost for the loopback redirect.
   final flow = Flow.authorizationCodeWithPKCE(client)
-    ..scopes.addAll(const ['openid', 'email', 'profile'])
+    ..scopes.addAll(openIDScopes(issuerInfo.metadata.scopesSupported))
     ..redirectUri = Uri.parse('http://127.0.0.1:4567/');
 
   final authenticator = Authenticator.fromFlow(
@@ -46,6 +46,7 @@ Future<OpenIDResult> getOpenIDIdToken({
   return (
     idToken: idToken,
     accessToken: tokenResponse.accessToken,
+    refreshToken: tokenResponse.refreshToken,
     code: null,
     codeVerifier: null,
     redirectUri: null,

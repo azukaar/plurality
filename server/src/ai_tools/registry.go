@@ -2,6 +2,7 @@ package ai_tools
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/azukaar/plurality/src/auth"
@@ -72,7 +73,32 @@ func ShouldStripResponse(content string) bool {
 	return strings.HasPrefix(content, "base64,")
 }
 
-func GetRequests(userID string, model utils.Model, ClientSideTools []utils.FunctionToolsRequest, hasAttachments bool, hasDocumentAttachments bool, hasClientFolder bool) []utils.ToolsRequest {
+// registryTools returns the registered tools ordered by ID.
+func registryTools() []utils.AITool {
+	out := make([]utils.AITool, 0, len(Registry))
+	for _, tool := range Registry {
+		out = append(out, tool)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ToolID < out[j].ToolID })
+	return out
+}
+
+// sortedByName returns a copy of the client's tools ordered by name.
+func sortedByName(tools []utils.FunctionToolsRequest) []utils.FunctionToolsRequest {
+	out := append([]utils.FunctionToolsRequest(nil), tools...)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// GetRequests returns the tool definitions to send to the LLM.
+//
+// They open the prompt, so any change here (even of order) makes the provider's
+// prompt cache miss for the whole conversation. The list must only depend on
+// what the user selected, never on what the conversation contains.
+//
+// persisted is false for the stateless OpenAI-compatible endpoint, which has no
+// stored conversation for the attachment tools to read from.
+func GetRequests(userID string, model utils.Model, ClientSideTools []utils.FunctionToolsRequest, persisted bool, hasClientFolder bool) []utils.ToolsRequest {
 	var requests []utils.ToolsRequest
 	var selected = model.Tools
 
@@ -85,7 +111,7 @@ func GetRequests(userID string, model utils.Model, ClientSideTools []utils.Funct
 		clientSent[ct.Name] = true
 	}
 
-	for _, tool := range Registry {
+	for _, tool := range registryTools() {
 		if tool.ToolID == ConversationAttachmentsTool.ToolID || tool.ToolID == ReadDocumentTool.ToolID || tool.ToolID == SearchDocumentTool.ToolID {
 			continue // handled separately below
 		}
@@ -157,7 +183,7 @@ func GetRequests(userID string, model utils.Model, ClientSideTools []utils.Funct
 
 	// Client-side tools (MCP tools from Flutter, skills). MCP tools arrive
 	// already namespaced from the client.
-	for _, tool := range ClientSideTools {
+	for _, tool := range sortedByName(ClientSideTools) {
 		if _, ok := selected[tool.Name]; ok {
 			requests = append(requests, utils.ToolsRequest{
 				Type:     "function",
@@ -166,13 +192,10 @@ func GetRequests(userID string, model utils.Model, ClientSideTools []utils.Funct
 		}
 	}
 
-	// Force-include conversation_attachments when the conversation has attachments
-	if hasAttachments {
+	// Force-include the attachment and document tools from the first message on.
+	// Adding them when the first attachment shows up would cost a full cache miss.
+	if persisted {
 		requests = append(requests, ConversationAttachmentsTool.ToolRequest)
-	}
-
-	// Force-include document tools when the conversation has document attachments
-	if hasDocumentAttachments {
 		requests = append(requests, ReadDocumentTool.ToolRequest)
 		requests = append(requests, SearchDocumentTool.ToolRequest)
 	}
@@ -226,7 +249,7 @@ func GetDisabledToolsSummary(userID string, model utils.Model, ClientSideTools [
 	var lines []string
 
 	// Builtin tools
-	for _, tool := range Registry {
+	for _, tool := range registryTools() {
 		if tool.ToolID == ConversationAttachmentsTool.ToolID || tool.ToolID == ReadDocumentTool.ToolID || tool.ToolID == SearchDocumentTool.ToolID {
 			continue
 		}
@@ -256,7 +279,7 @@ func GetDisabledToolsSummary(userID string, model utils.Model, ClientSideTools [
 	}
 
 	// Client-side tools
-	for _, tool := range ClientSideTools {
+	for _, tool := range sortedByName(ClientSideTools) {
 		if _, ok := selected[tool.Name]; !ok {
 			lines = append(lines, fmt.Sprintf("- %s: %s", tool.Name, truncateWords(tool.Description, 20)))
 		}

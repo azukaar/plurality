@@ -19,7 +19,7 @@ import (
 // turns (older) and the live tail (newer). It is invisible to the client —
 // getConversationFromDB filters it out — and only flows to the LLM when eco
 // mode is enabled (see ai/eco.go::filterCheckpointsForRequest).
-const EcoCheckpointToolName = "eco_checkpoint"
+const EcoCheckpointToolName = utils.EcoCheckpointToolName
 
 // CheckpointPair locates and carries the contents of a conversation's
 // rolling checkpoint, if any. AssistantID is the row id of the assistant
@@ -34,21 +34,9 @@ type CheckpointPair struct {
 }
 
 // IsCheckpointMessage reports whether the given message represents one half
-// of an eco checkpoint pair. The assistant half carries a single tool call
-// whose function name is EcoCheckpointToolName; the tool half carries that
-// name in msg.Name.
+// of an eco checkpoint pair.
 func IsCheckpointMessage(msg utils.Message) bool {
-	if msg.Role == "tool" && msg.Name == EcoCheckpointToolName {
-		return true
-	}
-	if msg.Role == "assistant" {
-		for _, tc := range msg.ToolCalls {
-			if tc.Function.Name == EcoCheckpointToolName {
-				return true
-			}
-		}
-	}
-	return false
+	return utils.IsCheckpointMessage(msg)
 }
 
 // FilterOutCheckpoints returns a copy of messages with every checkpoint

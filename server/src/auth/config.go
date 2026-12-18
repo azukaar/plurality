@@ -7,8 +7,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/azukaar/plurality/src/utils"
 )
@@ -33,6 +35,9 @@ type OpenIDConfig struct {
 	Issuer    string   `json:"issuer"`
 	ClientID  string   `json:"client_id"`
 	Allowlist []string `json:"allowlist"`
+	// RecheckMinutes is how often a signed-in OpenID session is re-checked with
+	// the provider (see openid_session.go). Zero or less means the default, 60.
+	RecheckMinutes int `json:"recheck_minutes,omitempty"`
 }
 
 // ShortcutModel is one model entry inside a shortcut. Tools maps tool keys
@@ -93,6 +98,19 @@ type EcoConfig struct {
 	TargetTokens  int `json:"target_tokens"`
 }
 
+// EmbeddingConfig selects the model behind conversation search. Model is a
+// model_name from litellm_config.yaml and Dimension is the length of the
+// vectors it returns. Changing either one discards the stored vectors and
+// re-embeds every message in the background (see search/index.go).
+//
+// MaxDistance is the cosine distance above which a hit counts as unrelated.
+// It depends on the model; zero or less means the default, 0.75.
+type EmbeddingConfig struct {
+	Model       string  `json:"model"`
+	Dimension   int     `json:"dimension"`
+	MaxDistance float64 `json:"max_distance,omitempty"`
+}
+
 type Config struct {
 	JWTSecret     string              `json:"jwt_secret"`
 	OpenID        OpenIDConfig        `json:"openid"`
@@ -100,6 +118,7 @@ type Config struct {
 	Webhook       WebhookConfig       `json:"webhook"`
 	Notifications NotificationsConfig `json:"notifications"`
 	Eco           EcoConfig           `json:"eco"`
+	Embedding     EmbeddingConfig     `json:"embedding"`
 }
 
 const (
@@ -107,6 +126,8 @@ const (
 	defaultPerWebhookPerMinute = 10
 	defaultEcoTriggerTokens    = 100000
 	defaultEcoTargetTokens     = 50000
+	defaultEmbeddingModel      = "text-embedding-3-small"
+	defaultEmbeddingDimension  = 1536
 )
 
 // ReservedShortcutNames are the picker-visible shortcut names, in display order.
@@ -157,6 +178,10 @@ func LoadConfig() error {
 				TriggerTokens: defaultEcoTriggerTokens,
 				TargetTokens:  defaultEcoTargetTokens,
 			},
+			Embedding: EmbeddingConfig{
+				Model:     defaultEmbeddingModel,
+				Dimension: defaultEmbeddingDimension,
+			},
 		}
 		validateShortcuts(&cfg)
 		if err := writeConfigLocked(); err != nil {
@@ -191,6 +216,14 @@ func LoadConfig() error {
 		}
 		if loaded.Eco.TargetTokens <= 0 {
 			loaded.Eco.TargetTokens = defaultEcoTargetTokens
+			needsWrite = true
+		}
+		if loaded.Embedding.Model == "" {
+			loaded.Embedding.Model = defaultEmbeddingModel
+			needsWrite = true
+		}
+		if loaded.Embedding.Dimension <= 0 {
+			loaded.Embedding.Dimension = defaultEmbeddingDimension
 			needsWrite = true
 		}
 		cfg = loaded
@@ -246,6 +279,19 @@ func applyEnvOverrides() {
 			}
 		}
 		cfg.OpenID.Allowlist = out
+	}
+	if v := os.Getenv("OPENID_RECHECK_MINUTES"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			cfg.OpenID.RecheckMinutes = n
+		}
+	}
+	if v := os.Getenv("EMBEDDING_MODEL"); v != "" {
+		cfg.Embedding.Model = v
+	}
+	if v := os.Getenv("EMBEDDING_DIMENSION"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			cfg.Embedding.Dimension = n
+		}
 	}
 	if v := os.Getenv("NTFY_URL"); v != "" {
 		cfg.Notifications.NtfyURL = v
@@ -309,6 +355,20 @@ func OpenIDEnabled() bool {
 	cfgMu.RLock()
 	defer cfgMu.RUnlock()
 	return cfg.OpenID.Enabled && cfg.OpenID.Issuer != "" && cfg.OpenID.ClientID != ""
+}
+
+const defaultOpenIDRecheckMinutes = 60
+
+// openIDRecheckEvery is how long an OpenID session is trusted before its
+// provider grant is redeemed again.
+func openIDRecheckEvery() time.Duration {
+	cfgMu.RLock()
+	defer cfgMu.RUnlock()
+	n := cfg.OpenID.RecheckMinutes
+	if n <= 0 {
+		n = defaultOpenIDRecheckMinutes
+	}
+	return time.Duration(n) * time.Minute
 }
 
 // AllowlistMatch returns true if the email or any of the given names (e.g.

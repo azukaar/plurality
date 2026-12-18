@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -512,6 +513,9 @@ func ToolsRequests(userID string) []utils.ToolsRequest {
 			},
 		})
 	}
+	// The tool list opens the prompt, and prompt caches only match text that
+	// starts the same way: map order would make every request a cache miss.
+	sort.Slice(out, func(i, j int) bool { return out[i].Function.Name < out[j].Function.Name })
 	return out
 }
 

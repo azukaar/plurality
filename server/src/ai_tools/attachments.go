@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/azukaar/plurality/src/storage"
 	"github.com/azukaar/plurality/src/utils"
@@ -21,7 +22,7 @@ var ConversationAttachmentsTool = utils.AITool{
 		Type: "function",
 		Function: utils.FunctionToolsRequest{
 			Name:        "conversation_attachments",
-			Description: "Retrieve conversation attachments omitted for context savings. Mode 'list': returns metadata. Mode 'get': retrieves up to 5 attachments with optional byte-range slicing.",
+			Description: "Retrieve conversation attachments that were too large to show in full. Mode 'list': returns metadata. Mode 'get': retrieves up to 5 attachments with optional byte-range slicing. Text is limited to 50 KB per call: read larger attachments in several calls with 'from' and 'to'.",
 			Parameters: &utils.ParameterToolsRequest{
 				Type: "object",
 				Properties: map[string]utils.PropertyParameterToolsRequest{
@@ -108,6 +109,10 @@ func handleGet(index utils.AttachmentIndex, attachmentsJSON string) utils.Messag
 	var parts []utils.ContentPart
 	var notFound []string
 
+	// What is returned here stays in context until compaction, so one call may
+	// not bring in more text than a single inline attachment could.
+	budget := utils.MaxInlineAttachmentBytes
+
 	for _, req := range requests {
 		content, ok := index.ContentMap[req.ID]
 		if !ok {
@@ -134,7 +139,6 @@ func handleGet(index utils.AttachmentIndex, attachmentsJSON string) utils.Messag
 		if req.To != nil && *req.To > from && *req.To <= total {
 			to = *req.To
 		}
-		sliced := content[from:to]
 
 		if attMeta != nil && attMeta.Type == "image_url" {
 			// Resolve internal URLs to data URIs so the AI can see the image
@@ -161,6 +165,21 @@ func handleGet(index utils.AttachmentIndex, attachmentsJSON string) utils.Messag
 			})
 		} else {
 			// Text-based attachment (snippet, file, etc.)
+			if to-from > budget {
+				to = from + budget
+				for to > from && !utf8.RuneStart(content[to]) {
+					to--
+				}
+			}
+			if to <= from {
+				parts = append(parts, utils.ContentPart{
+					Type: "text",
+					Text: fmt.Sprintf("[Attachment %s not returned: this call reached its size limit. Request it in another call.]", req.ID),
+				})
+				continue
+			}
+			budget -= to - from
+			sliced := content[from:to]
 			label := req.ID
 			if attMeta != nil && attMeta.Ext != "" {
 				label = fmt.Sprintf("%s (%s)", req.ID, attMeta.Ext)

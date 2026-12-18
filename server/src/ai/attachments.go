@@ -3,6 +3,7 @@ package ai
 import (
 	"encoding/base64"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/azukaar/plurality/src/docsupport"
 	"github.com/azukaar/plurality/src/storage"
@@ -11,232 +12,233 @@ import (
 
 const kb = 1024
 
-// PrepareMessagesForAI processes conversation messages before sending them to an
-// AI provider. It replaces old/large attachments with lightweight placeholders
-// to save context window tokens, while keeping recent attachments intact.
+// previewBytes is how much of each end of an omitted text the placeholder shows.
+// A long paste usually has the user's actual request at one end or the other.
+const previewBytes = 1 * kb
+
+// Providers cap the size of a request (Anthropic: 32 MB, base64 included).
+// Past maxImageBytes the oldest images are dropped until half is left, so the
+// history changes once in a while rather than with every new image.
+const maxImageBytes = 16 * 1024 * kb
+
+// PrepareMessagesForAI returns the messages to send to the provider: the
+// history as the eco setting shows it, with oversized attachments replaced by
+// placeholders and images loaded from disk.
 //
-// Staleness is size-based: attachments >50KB are replaced after 1 user message,
-// >25KB after 2, and smaller ones after 3.
+// Every message must come out the same on each call for the provider's prompt
+// cache to match. What becomes of a message may depend on the message itself and
+// on those before it, never on how many came after. The exceptions are
+// compaction and dropping images, which are rare by design.
+func PrepareMessagesForAI(conv utils.Conversation, model utils.Model) []utils.Message {
+	return reInflateImageURLs(visibleMessages(conv, model))
+}
+
+// visibleMessages is PrepareMessagesForAI without reading the images.
+func visibleMessages(conv utils.Conversation, model utils.Model) []utils.Message {
+	// Placeholders are only useful to a model that can call the tools, on a
+	// conversation those tools can load.
+	canRecall := conv.ID != "" && Models.IsActionModel(model.Name)
+
+	// The policy runs on the full history: attachment IDs are positional.
+	messages := applyAttachmentPolicy(conv.Messages, canRecall)
+	messages = filterCheckpointsForRequest(messages, conv.ModelSelected.EcoMode)
+	return moveToolImages(messages)
+}
+
+// applyAttachmentPolicy decides what the model sees of each attachment:
 //
-// For non-action models (no function calling), stale images are stripped entirely
-// since there is no way for the model to retrieve them. Text-based attachments
-// (snippets, files) are kept inline regardless.
+//   - Text up to MaxInlineAttachmentBytes stays inline. Longer text is always
+//     replaced by a placeholder, from the first turn.
+//   - Documents (PDF, DOCX...) are always a placeholder. They are binary files,
+//     read with read_document.
+//   - Images uploaded by the user or fetched with conversation_attachments stay
+//     inline. Images returned by other tools are always a placeholder.
 //
-// Returns the processed messages, whether the conversation has any attachments,
-// and whether any of them are document attachments (PDF, etc.).
-func PrepareMessagesForAI(messages []utils.Message, model utils.Model) ([]utils.Message, bool, bool) {
+// When canRecall is false nothing can be fetched back, so everything stays
+// inline except tool images, which are dropped.
+//
+// The input is not modified.
+func applyAttachmentPolicy(messages []utils.Message, canRecall bool) []utils.Message {
+	type position struct{ msg, part int }
 	index := utils.BuildAttachmentIndex(messages, storage.FileSizeFromURL)
-
-	if len(index.Items) == 0 {
-		utils.Debug("[Attachments] No attachments found in conversation")
-		return messages, false, false
-	}
-
-	hasDocumentAttachments := false
-	for _, item := range index.Items {
-		if docsupport.IsDocumentType(item.Type) {
-			hasDocumentAttachments = true
-			break
-		}
-	}
-
-	utils.Log("[Attachments] Found %d attachment(s) in conversation", len(index.Items))
-
-	isAction := Models.IsActionModel(model.Name)
-
-	// Count user messages from the end to determine how many user messages
-	// have been sent since each point in the conversation.
-	// userMessagesSince[i] = number of user messages after message i (exclusive)
-	userMessagesSince := make([]int, len(messages))
-	userCount := 0
-	for i := len(messages) - 1; i >= 0; i-- {
-		userMessagesSince[i] = userCount
-		if messages[i].Role == "user" {
-			userCount++
-		}
-	}
-
-	// Build a lookup: (messageIndex, partIndex) -> AttachmentMeta
-	type key struct{ msg, part int }
-	attByPos := make(map[key]utils.AttachmentMeta)
+	attachments := make(map[position]utils.AttachmentMeta, len(index.Items))
 	for _, att := range index.Items {
-		attByPos[key{att.MessageIndex, att.PartIndex}] = att
+		attachments[position{att.MessageIndex, att.PartIndex}] = att
 	}
 
-	removedCount := 0
-	savedBytes := 0
+	type inlineImage struct {
+		position
+		size int
+	}
+	var images []inlineImage // oldest first
+	imageBytes := 0
+	dropped := map[position]bool{}
 
-	// Deep copy messages and replace stale attachments
+	for i, msg := range messages {
+		for j, part := range msg.ContentParts() {
+			if part.Type != "image_url" || part.ImageURL == nil || !showsImages(msg) {
+				continue
+			}
+			size := len(part.ImageURL.URL)
+			if storage.IsInternalURL(part.ImageURL.URL) {
+				size = int(storage.FileSizeFromURL(part.ImageURL.URL))
+			}
+			images = append(images, inlineImage{position{i, j}, size})
+			imageBytes += size
+			if imageBytes <= maxImageBytes {
+				continue
+			}
+			for len(images) > 1 && imageBytes > maxImageBytes/2 {
+				dropped[images[0].position] = true
+				imageBytes -= images[0].size
+				images = images[1:]
+			}
+		}
+	}
+
 	result := make([]utils.Message, len(messages))
 	for i, msg := range messages {
+		result[i] = msg
 		parts := msg.ContentParts()
-		if parts == nil {
-			result[i] = msg
-			continue
-		}
-
-		msgsSince := userMessagesSince[i]
 		newParts := make([]utils.ContentPart, 0, len(parts))
 		changed := false
-
-		for partIdx, part := range parts {
-			att, isAttachment := attByPos[key{i, partIdx}]
-			if !isAttachment {
-				newParts = append(newParts, part)
-				continue
-			}
-
-			// Images use role-based staleness: user-uploaded and explicit
-			// conversation_attachments recalls are visible only on their active
-			// turn (threshold 1); assistant/tool-side images are stripped
-			// immediately (threshold 0) — the LLM must call
-			// conversation_attachments to actually see them.
-			//
-			// Non-image attachments keep size-based thresholds and the
-			// "tiny attachments are always cheap to keep" guard.
-			var threshold int
-			if part.Type == "image_url" {
-				isRecall := msg.Role == "tool" && msg.Name == "conversation_attachments"
-				if msg.Role == "user" || isRecall {
-					threshold = 1
-				} else {
-					threshold = 0
-				}
-			} else {
-				if att.Size < 3*kb {
-					newParts = append(newParts, part)
-					continue
-				}
-				threshold = 3
-				if att.Size > 50*kb {
-					threshold = 1
-				} else if att.Size > 25*kb {
-					threshold = 2
-				}
-			}
-
-			if msgsSince < threshold {
-				// Recent enough — keep intact
-				newParts = append(newParts, part)
-				continue
-			}
-
-			// Attachment is stale
+		replace := func(text string) {
+			newParts = append(newParts, utils.ContentPart{Type: "text", Text: text})
 			changed = true
-			removedCount++
-			savedBytes += att.Size
+		}
 
-			if isAction {
-				// Replace with placeholder text
-				desc := att.Type
-				if att.Ext != "" {
-					desc = att.Ext
-				}
-				var placeholder string
-				if docsupport.IsDocumentType(att.Type) {
-					placeholder = fmt.Sprintf(
-						"[Document omitted: %s (%s, %d bytes). Use the \"read_document\" function to extract and read its text content.]",
-						att.ID, desc, att.Size,
-					)
+		for j, part := range parts {
+			pos := position{i, j}
+			att, isAttachment := attachments[pos]
+
+			switch {
+			case part.Type == "image_url" && dropped[pos]:
+				if isAttachment && canRecall {
+					replace(placeholder(att))
 				} else {
-					placeholder = fmt.Sprintf(
-						"[Attachment omitted: %s (%s, %d bytes). Use the \"conversation_attachments\" function to retrieve it.]",
-						att.ID, desc, att.Size,
-					)
+					replace("[An older image was removed to keep the request within size limits.]")
 				}
-				newParts = append(newParts, utils.ContentPart{
-					Type: "text",
-					Text: placeholder,
-				})
-			} else {
-				// Non-action model: strip images entirely, keep text-based attachments
-				if part.Type == "image_url" {
-					// Drop it — model can't retrieve it
-					continue
+
+			case part.Type == "image_url" && !showsImages(msg):
+				if isAttachment && canRecall {
+					replace(placeholder(att))
+				} else {
+					changed = true
 				}
-				// Keep snippet/file content inline
+
+			case part.Type == "image_url" && isAttachment && canRecall:
+				// Give the model the ID it needs to refer to the image, to edit
+				// it for example.
+				replace(attachmentLabel(att))
+				newParts = append(newParts, part)
+
+			case !isAttachment || !canRecall || part.Type == "image_url" || msg.Role == "assistant":
+				newParts = append(newParts, part)
+
+			case docsupport.IsDocumentType(att.Type):
+				replace(placeholder(att))
+
+			case att.Size > utils.MaxInlineAttachmentBytes:
+				replace(placeholder(att) + preview(part.Text))
+
+			default:
 				newParts = append(newParts, part)
 			}
 		}
 
-		if !changed {
-			result[i] = msg
-		} else {
-			result[i] = utils.Message{
-				Role:             msg.Role,
-				ToolCalls:        msg.ToolCalls,
-				ToolCallID:       msg.ToolCallID,
-				Name:             msg.Name,
-				Timestamp:        msg.Timestamp,
-				TotalTokens:      msg.TotalTokens,
-				PromptTokens:     msg.PromptTokens,
-				CompletionTokens: msg.CompletionTokens,
-				ResponseCost:     msg.ResponseCost,
-				Model:            msg.Model,
-			}
-			if len(newParts) > 0 {
-				result[i].Content = utils.NewPartsContent(newParts)
-			}
+		if changed {
+			result[i].Content = utils.NewPartsContent(newParts)
 		}
 	}
+	return result
+}
 
-	// Strip conversation_attachments tool results — always threshold 1
-	// (they are re-fetched on demand, keeping them duplicates the data)
-	for i, msg := range result {
-		if msg.Role != "tool" || msg.Name != "conversation_attachments" {
-			continue
-		}
-		if userMessagesSince[i] >= 1 {
-			contentSize := len(msg.TextContent())
-			removedCount++
-			savedBytes += contentSize
-			result[i] = utils.Message{
-				Role:       msg.Role,
-				Content:    utils.NewTextContent("Attachment tool result omitted. Call conversation_attachments again if needed."),
-				ToolCallID: msg.ToolCallID,
-				Name:       msg.Name,
-				Timestamp:  msg.Timestamp,
-			}
-		}
+// showsImages reports whether the images of a message are meant for the model to
+// look at, rather than produced for the user.
+func showsImages(msg utils.Message) bool {
+	return msg.Role == "user" || (msg.Role == "tool" && msg.Name == "conversation_attachments")
+}
+
+func attachmentLabel(att utils.AttachmentMeta) string {
+	if att.Filename != "" {
+		return fmt.Sprintf("[Attachment %s: %s]", att.ID, att.Filename)
 	}
+	return fmt.Sprintf("[Attachment %s]", att.ID)
+}
 
-	// Move image parts from tool results into user messages so the AI can see them.
-	// LLM APIs don't support images inside tool results — only in user messages.
-	// This only modifies the ephemeral copy, not the DB.
-	var finalResult []utils.Message
-	for _, msg := range result {
-		if msg.Role == "tool" && msg.HasImages() {
-			var toolParts []utils.ContentPart
-			var imageParts []utils.ContentPart
-			for _, part := range msg.ContentParts() {
-				if part.Type == "image_url" {
-					imageParts = append(imageParts, part)
-				} else {
-					toolParts = append(toolParts, part)
-				}
-			}
-			// Keep tool result with text only, add pointer if no text remains
-			if len(toolParts) == 0 {
-				toolParts = []utils.ContentPart{{Type: "text", Text: "See attached image in next user message."}}
-			}
-			msg.Content = utils.NewPartsContent(toolParts)
-			finalResult = append(finalResult, msg)
-			// Inject user message with images right after
-			finalResult = append(finalResult, utils.Message{
+func placeholder(att utils.AttachmentMeta) string {
+	desc := att.Type
+	if att.Ext != "" {
+		desc = att.Ext
+	}
+	if att.Filename != "" {
+		desc = att.Filename + ", " + desc
+	}
+	if docsupport.IsDocumentType(att.Type) {
+		return fmt.Sprintf(
+			"[Document omitted: %s (%s, %d bytes). Use the \"read_document\" function to extract and read its text content, or \"search_document\" to search it.]",
+			att.ID, desc, att.Size,
+		)
+	}
+	return fmt.Sprintf(
+		"[Attachment omitted: %s (%s, %d bytes). Use the \"conversation_attachments\" function to retrieve it.]",
+		att.ID, desc, att.Size,
+	)
+}
+
+// preview returns both ends of an omitted text.
+func preview(text string) string {
+	head, tail := previewBytes, len(text)-previewBytes
+	for head > 0 && !utf8.RuneStart(text[head]) {
+		head--
+	}
+	for tail < len(text) && !utf8.RuneStart(text[tail]) {
+		tail++
+	}
+	return fmt.Sprintf("\nIt starts with:\n%s\n[...]\nIt ends with:\n%s", text[:head], text[tail:])
+}
+
+// moveToolImages moves image parts from tool results into user messages so the
+// AI can see them. LLM APIs don't support images inside tool results — only in
+// user messages. This only modifies the ephemeral copy, not the DB.
+func moveToolImages(messages []utils.Message) []utils.Message {
+	result := make([]utils.Message, 0, len(messages))
+	var imageParts []utils.ContentPart
+	flush := func() {
+		if len(imageParts) > 0 {
+			result = append(result, utils.Message{
 				Role:    "user",
 				Content: utils.NewPartsContent(imageParts),
 			})
-		} else {
-			finalResult = append(finalResult, msg)
+			imageParts = nil
 		}
 	}
-
-	utils.Debug("[Attachments] Indexed and removed %d attachment(s) (%d KB saved)", removedCount, savedBytes/kb)
-
-	// Re-inflate internal URLs back to data URIs so LLMs can see the images
-	finalResult = reInflateImageURLs(finalResult)
-
-	return finalResult, true, hasDocumentAttachments
+	for _, msg := range messages {
+		if msg.Role != "tool" {
+			// Not before: the results of parallel tool calls must stay together.
+			flush()
+		}
+		if msg.Role != "tool" || !msg.HasImages() {
+			result = append(result, msg)
+			continue
+		}
+		var toolParts []utils.ContentPart
+		for _, part := range msg.ContentParts() {
+			if part.Type == "image_url" {
+				imageParts = append(imageParts, part)
+			} else {
+				toolParts = append(toolParts, part)
+			}
+		}
+		// Keep tool result with text only, add pointer if no text remains
+		if len(toolParts) == 0 {
+			toolParts = []utils.ContentPart{{Type: "text", Text: "See attached image in next user message."}}
+		}
+		msg.Content = utils.NewPartsContent(toolParts)
+		result = append(result, msg)
+	}
+	flush()
+	return result
 }
 
 // reInflateImageURLs reads image files from disk for any ContentPart that uses

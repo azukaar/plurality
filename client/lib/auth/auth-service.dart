@@ -307,6 +307,7 @@ class AuthService {
       body: jsonEncode({
         if (result.idToken != null) 'id_token': result.idToken,
         if (result.accessToken != null) 'access_token': result.accessToken,
+        if (result.refreshToken != null) 'refresh_token': result.refreshToken,
         if (result.code != null) 'code': result.code,
         if (result.codeVerifier != null) 'code_verifier': result.codeVerifier,
         if (result.redirectUri != null) 'redirect_uri': result.redirectUri,

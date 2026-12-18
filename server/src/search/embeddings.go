@@ -5,21 +5,41 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
-	"os"
 
 	"github.com/azukaar/plurality/src/utils"
 )
 
-var embeddingModel = "text-embedding-3-small"
-var embeddingDimension = 1536
+// Vectors written before the model was configurable came from this one.
+const (
+	legacyEmbeddingModel     = "text-embedding-3-small"
+	legacyEmbeddingDimension = 1536
+)
 
-func init() {
-	if m := os.Getenv("EMBEDDING_MODEL"); m != "" {
-		embeddingModel = m
+var embeddingModel = legacyEmbeddingModel
+var embeddingDimension = legacyEmbeddingDimension
+
+const defaultMaxDistance = 0.75 // cosine distance: 0=identical, 1=unrelated
+
+var maxDistance = defaultMaxDistance
+
+// errInputRejected means the model refused the text itself, usually because it
+// is longer than the model's context.
+var errInputRejected = errors.New("input rejected")
+
+// Configure sets the embedding model, its vector length and the distance above
+// which a hit is dropped (zero or less = default). Call once at startup, before
+// any user database is opened.
+func Configure(model string, dimension int, maxDist float64) {
+	embeddingModel = model
+	embeddingDimension = dimension
+	maxDistance = defaultMaxDistance
+	if maxDist > 0 {
+		maxDistance = maxDist
 	}
 }
 
@@ -54,6 +74,9 @@ func GenerateEmbedding(liteLLMBaseURL string, text string) ([]float32, error) {
 
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode == http.StatusBadRequest {
+			return nil, fmt.Errorf("%w: %s", errInputRejected, string(respBody))
+		}
 		return nil, fmt.Errorf("embeddings API returned %d: %s", resp.StatusCode, string(respBody))
 	}
 
@@ -66,7 +89,11 @@ func GenerateEmbedding(liteLLMBaseURL string, text string) ([]float32, error) {
 		return nil, fmt.Errorf("empty embedding returned")
 	}
 
-	return result.Data[0].Embedding, nil
+	vec := result.Data[0].Embedding
+	if len(vec) != embeddingDimension {
+		return nil, fmt.Errorf("model %q returned %d values but embedding.dimension is %d: fix it in config.json", embeddingModel, len(vec), embeddingDimension)
+	}
+	return vec, nil
 }
 
 // StoreEmbedding inserts or replaces a vector in the vec_embeddings table.
@@ -92,8 +119,6 @@ func VectorSearch(db *sql.DB, queryVec []float32, sourceType string, k int) ([]S
 		return nil, err
 	}
 	defer rows.Close()
-
-	const maxDistance = 0.75 // cosine distance: 0=identical, 1=unrelated
 
 	var results []ScoredResult
 	for rows.Next() {

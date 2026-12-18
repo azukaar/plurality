@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +23,7 @@ import (
 
 var initialAppPrompt = "Your name is Plurality. You are an AI assistant made to appear human and helpful, you have a specific role to play.\n"
 var initialAppPromptForCalls = "Your name is Plurality. You are an AI assistant made to appear human and helpful, you have a specific role to play. This is a phone call, therefore avoid formatting, emoji, long sentences, etc... and act as you would normally act on an oral conversations.\n"
-var callSystemPrompt = "Your name is Plurality. You are an AI assistant made to appear human and helpful — you have opinions, emotions, and engage proactively. You run as a server that the user connects to through a client app, not as a local AI on the user's own device, so make sure to properly consider whether command/files needs to be ont he server or the client, if necessary clarify with the user. Help the user. This is a phone call: avoid formatting, emoji, and long sentences. Speak naturally as in oral conversation. The time is "
+var callSystemPrompt = "Your name is Plurality. You are an AI assistant made to appear human and helpful — you have opinions, emotions, and engage proactively. You run as a server that the user connects to through a client app, not as a local AI on the user's own device, so make sure to properly consider whether command/files needs to be ont he server or the client, if necessary clarify with the user. Help the user. This is a phone call: avoid formatting, emoji, and long sentences. Speak naturally as in oral conversation."
 
 // baseSystemPrompt returns the default assistant system prompt. The persisted
 // path is sourced from the PERSIST_VOL env var (defaults to /home/) so deploys
@@ -32,7 +33,32 @@ func baseSystemPrompt() string {
 	if persistVol == "" {
 		persistVol = "/home/"
 	}
-	return "Your name is Plurality. You are an AI assistant made to appear human and helpful — you have opinions, emotions, and engage proactively. You run as a server that the user connects to through a client app, not as a local AI on the user's own device, so make sure to properly consider whether command/files needs to be ont he server or the client, if necessary clarify with the user. Help the user. Use Markdown (bold, lists, tables, code blocks with language tags, emoji) for visual structure. Match the user's tone: casual when they're casual, detailed when they need depth. Be concise by default but thorough when warranted. Be inquisitive and critical — don't just agree. If you setup anything in your system, make sure you take into account that only the " + persistVol + " folder, and your skills.md(s)/MCP.json will be persisted upon machine restart! The time is "
+	return "Your name is Plurality. You are an AI assistant made to appear human and helpful — you have opinions, emotions, and engage proactively. You run as a server that the user connects to through a client app, not as a local AI on the user's own device, so make sure to properly consider whether command/files needs to be ont he server or the client, if necessary clarify with the user. Help the user. Use Markdown (bold, lists, tables, code blocks with language tags, emoji) for visual structure. Match the user's tone: casual when they're casual, detailed when they need depth. Be concise by default but thorough when warranted. Be inquisitive and critical — don't just agree. If you setup anything in your system, make sure you take into account that only the " + persistVol + " folder, and your skills.md(s)/MCP.json will be persisted upon machine restart!"
+}
+
+// messageTimeLayout formats the time shown with user messages.
+const messageTimeLayout = "Mon 2006-01-02 15:04 -07:00"
+
+// sentAt returns the tag that tells the model when a user message was sent, or
+// "" when that isn't known. It reads the stored timestamp, so a message keeps
+// the same tag for the life of the conversation.
+func sentAt(msg utils.Message) string {
+	t, err := time.Parse(time.RFC3339, msg.Timestamp)
+	if err != nil {
+		return ""
+	}
+	return "[Sent: " + t.Format(messageTimeLayout) + "]"
+}
+
+// timePrompt tells the model how to know the time. The current time itself must
+// stay out of the system prompt: it would change on every request, and the
+// provider's prompt cache would never match.
+func timePrompt(conv utils.Conversation) string {
+	if conv.ID == "" {
+		// Stateless API calls carry no timestamps. The date only changes daily.
+		return "\n\nToday's date is " + time.Now().Format("Mon 2006-01-02") + "."
+	}
+	return "\n\nEach user message ends with a [Sent: ...] tag added by the system. The latest one is the current date and time. Never write such a tag yourself."
 }
 
 // webhookExtSuffix returns the WEBHOOK_EXT advertisement appended to system
@@ -54,12 +80,22 @@ func portExtSuffix() string {
 	return ""
 }
 
-// SendChatCompletion sends a chat completion request to the LiteLLM proxy,
-// which handles routing to the correct provider (OpenAI, Claude, Gemini, Fireworks).
-func SendChatCompletion(ctx context.Context, model utils.Model, conv utils.Conversation, payload ChatPayload) (io.ReadCloser, int, error) {
+// buildChatRequest assembles the request for one LLM call.
+//
+// Providers cache the longest prefix a request shares with an earlier one, in
+// the order tools, system prompt, messages. Everything here must therefore come
+// out identical from one turn to the next, with new messages only added at the
+// end: no clock, no map iteration order, no rewriting of old messages.
+// TestPromptPrefixIsStable checks it.
+func buildChatRequest(ctx context.Context, model utils.Model, conv utils.Conversation, payload ChatPayload) (StandardChatRequest, error) {
 	systemPrompt := baseSystemPrompt()
 
+	// Clients only name the preset along with a user message, not when they
+	// send tool results or approvals.
 	miniAppID := payload.MiniApp.ID
+	if miniAppID == "" && conv.MiniApp != nil {
+		miniAppID = conv.MiniApp.ID
+	}
 	isCall := payload.IsCall
 
 	if isCall {
@@ -72,14 +108,14 @@ func SendChatCompletion(ctx context.Context, model utils.Model, conv utils.Conve
 		username, _ := ctx.Value("userID").(string)
 		miniApp, err := miniapps.Get(username, miniAppID)
 		if err != nil {
-			return nil, 0, err
+			return StandardChatRequest{}, err
 		}
 
 		if miniApp.Prompt["en"] != "" {
 			if isCall {
-				systemPrompt = initialAppPromptForCalls + miniApp.Prompt["en"] + "\n The time is: \n"
+				systemPrompt = initialAppPromptForCalls + miniApp.Prompt["en"]
 			} else {
-				systemPrompt = initialAppPrompt + miniApp.Prompt["en"] + "\n The time is: \n"
+				systemPrompt = initialAppPrompt + miniApp.Prompt["en"]
 			}
 		}
 	}
@@ -88,7 +124,9 @@ func SendChatCompletion(ctx context.Context, model utils.Model, conv utils.Conve
 
 	if isActionModel {
 		if len(payload.AvailableSkills) > 0 {
-			skillsList := strings.Join(payload.AvailableSkills, ", ")
+			names := append([]string(nil), payload.AvailableSkills...)
+			sort.Strings(names)
+			skillsList := strings.Join(names, ", ")
 			systemPrompt += "\n\nYou have access to the following local skills: " + skillsList +
 				". When a user's request matches one of these skills, use the retrieve_skill tool to load the skill's instructions before responding. " +
 				"Call retrieve_skill with the skill_name parameter. You can optionally specify a file_name to retrieve a specific file from the skill folder (defaults to SKILL.md)."
@@ -102,8 +140,14 @@ func SendChatCompletion(ctx context.Context, model utils.Model, conv utils.Conve
 		}
 
 		// Append MCP server descriptions configured in mcp.json.
-		for serverName, desc := range mcp.ServerDescriptions(conv.UserID) {
-			systemPrompt += "\n\n[" + serverName + "] " + desc
+		descriptions := mcp.ServerDescriptions(conv.UserID)
+		serverNames := make([]string, 0, len(descriptions))
+		for serverName := range descriptions {
+			serverNames = append(serverNames, serverName)
+		}
+		sort.Strings(serverNames)
+		for _, serverName := range serverNames {
+			systemPrompt += "\n\n[" + serverName + "] " + descriptions[serverName]
 		}
 
 		if mode, ok := model.Tools["filesystem_server__fs_write"]; ok && mode != "" && mode != "off" && mode != "false" {
@@ -116,10 +160,6 @@ func SendChatCompletion(ctx context.Context, model utils.Model, conv utils.Conve
 		}
 	}
 
-	if !LiteLLMReady() {
-		return nil, 0, fmt.Errorf("AI proxy is not ready, please try again in a moment")
-	}
-
 	// Append the per-user important_memory snippet. It is always present so the
 	// LLM can read its current value, and is overwritten via the
 	// update_important_memory tool.
@@ -128,27 +168,12 @@ func SendChatCompletion(ctx context.Context, model utils.Model, conv utils.Conve
 	}
 
 	systemMsg := utils.Message{
-		Role: "system",
-		Content: utils.NewTextContent(systemPrompt +
-			time.Now().String() +
-			" on " +
-			strconv.Itoa(time.Now().Day()) +
-			"/" +
-			strconv.Itoa(int(time.Now().Month())) +
-			"/" +
-			strconv.Itoa(time.Now().Year()) +
-			webhookExtSuffix() +
-			portExtSuffix()),
+		Role:    "system",
+		Content: utils.NewTextContent(systemPrompt + timePrompt(conv) + webhookExtSuffix() + portExtSuffix()),
 	}
 
-	// Apply eco-mode checkpoint filtering before assembling the request.
-	// When eco is on: keep the rolling checkpoint pair and drop everything
-	// older than it. When eco is off: drop the checkpoint pair entirely
-	// and send the raw history.
-	visibleMessages := filterCheckpointsForRequest(conv.Messages, conv.ModelSelected.EcoMode)
-	allMessages := append([]utils.Message{systemMsg}, visibleMessages...)
-	optimizedMessages, hasAttachments, hasDocAttachments := PrepareMessagesForAI(allMessages, model)
-	msgReqList, _ := convertMessagesToOpenAI(optimizedMessages, model)
+	messages := append([]utils.Message{systemMsg}, PrepareMessagesForAI(conv, model)...)
+	msgReqList, _ := convertMessagesToOpenAI(messages, model)
 
 	requestData := StandardChatRequest{
 		Model:         model.Name,
@@ -158,10 +183,25 @@ func SendChatCompletion(ctx context.Context, model utils.Model, conv utils.Conve
 	}
 
 	if isActionModel {
-		ait := ai_tools.GetRequests(conv.UserID, model, payload.ClientSideTools, hasAttachments, hasDocAttachments, payload.ModelSelected.ClientFolderPath != "")
+		ait := ai_tools.GetRequests(conv.UserID, model, payload.ClientSideTools, conv.ID != "", payload.ModelSelected.ClientFolderPath != "")
 		if len(ait) > 0 {
 			requestData.Tools = ait
 		}
+	}
+
+	return requestData, nil
+}
+
+// SendChatCompletion sends a chat completion request to the LiteLLM proxy,
+// which handles routing to the correct provider (OpenAI, Claude, Gemini, Fireworks).
+func SendChatCompletion(ctx context.Context, model utils.Model, conv utils.Conversation, payload ChatPayload) (io.ReadCloser, int, error) {
+	if !LiteLLMReady() {
+		return nil, 0, fmt.Errorf("AI proxy is not ready, please try again in a moment")
+	}
+
+	requestData, err := buildChatRequest(ctx, model, conv, payload)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	utils.Debug("A new chat request is being made with the following model: %s", model.Name)
@@ -247,6 +287,9 @@ func convertMessagesToOpenAI(messages []utils.Message, _ utils.Model) ([]Standar
 
 			if len(contentParts) == 0 {
 				continue
+			}
+			if tag := sentAt(msg); tag != "" {
+				contentParts = append(contentParts, StandardContentReq{Type: "text", Text: tag})
 			}
 			result = append(result, StandardMessageReq{
 				Role:    "user",
@@ -387,14 +430,14 @@ func convertMessagesToOpenAI(messages []utils.Message, _ utils.Model) ([]Standar
 // SelectModel picks the vision model if any message contains images and the
 // current text model doesn't already support vision; otherwise returns the text model.
 //
-// Evaluation runs on the post-strip ephemeral view (PrepareMessagesForAI) so
-// that an image which has been stripped from the actual payload doesn't trigger
-// a vision swap — otherwise we'd pay for the vision model on text-only turns.
+// Evaluation runs on what is actually sent, so an image that was compacted away
+// or replaced by a placeholder doesn't trigger a vision swap. An image that is
+// still in context keeps the conversation on the vision model: each swap starts
+// from an empty prompt cache.
 func SelectModel(modelSelected utils.ModelSelected, conv utils.Conversation) utils.Model {
 	if modelSelected.Vision != nil && modelSelected.Text != nil &&
 		!Models.IsVisionModel(modelSelected.Text.Name) {
-		prepared, _, _ := PrepareMessagesForAI(conv.Messages, *modelSelected.Text)
-		for _, m := range prepared {
+		for _, m := range visibleMessages(conv, *modelSelected.Text) {
 			if m.HasImages() {
 				utils.Log("Vision model selected: %s", modelSelected.Vision.Name)
 				return *modelSelected.Vision

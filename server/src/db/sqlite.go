@@ -14,6 +14,7 @@ import (
 	sqlite_vec "github.com/asg017/sqlite-vec-go-bindings/cgo"
 	_ "github.com/mattn/go-sqlite3"
 
+	"github.com/azukaar/plurality/src/search"
 	"github.com/azukaar/plurality/src/utils"
 )
 
@@ -75,13 +76,6 @@ CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages
 BEGIN
 	DELETE FROM messages_fts WHERE message_id = OLD.id;
 END;
-
--- sqlite-vec KNN search
-CREATE VIRTUAL TABLE IF NOT EXISTS vec_embeddings USING vec0(
-	source_type TEXT NOT NULL,
-	source_id   TEXT NOT NULL,
-	embedding   float[1536] distance_metric=cosine
-);
 `
 
 // InitSQLite reads the USER_DATA_STORAGE env var (default "./users-data"
@@ -143,9 +137,15 @@ func GetUserDB(userID string) (*sql.DB, error) {
 		utils.Error("[SQLite] migration response_cost failed", err)
 	}
 
-	actual, _ := userDBs.LoadOrStore(userID, db)
-	if actual.(*sql.DB) != db {
+	if err := search.PrepareIndex(db); err != nil {
+		utils.Error("[SQLite] preparing the search index failed", err)
+	}
+
+	actual, loaded := userDBs.LoadOrStore(userID, db)
+	if loaded {
 		db.Close()
+	} else {
+		go search.RebuildIndex(db, LiteLLMBaseURL, messageText)
 	}
 
 	return actual.(*sql.DB), nil
@@ -252,6 +252,11 @@ func unmarshalMessageContent(data *string) utils.MessageContent {
 	var mc utils.MessageContent
 	mc.UnmarshalJSON([]byte(*data))
 	return mc
+}
+
+// messageText returns the searchable text of a stored message.
+func messageText(content string) string {
+	return unmarshalMessageContent(&content).TextContent()
 }
 
 func marshalToolCalls(tcs []utils.ToolCall) *string {

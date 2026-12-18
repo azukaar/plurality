@@ -109,7 +109,7 @@ Env vars override anything in `config.json`.
 | `INIT_ADMIN_USER` / `INIT_ADMIN_PASSWORD` | Seed an admin account on first boot. |
 | `JWT_SECRET` | Signing secret for auth tokens. Auto-generated and persisted if unset. |
 | `LITELLM_URL` | Use an external LiteLLM proxy instead of the bundled one (default `http://127.0.0.1:4000`). |
-| `EMBEDDING_MODEL` | Model used to build search embeddings. |
+| `EMBEDDING_MODEL` / `EMBEDDING_DIMENSION` | Model used to build search embeddings and the length of its vectors. Same as `embedding` in `config.json` (see [litellm.md](litellm.md)). |
 | `DATA_DIR` | Override the server config/data directory (default `data/` next to the binary). |
 | `USER_DATA_STORAGE` | Override the per-user data root (default `users-data/`). |
 | `PERSIST_VOL` | Path advertised to the assistant as persistent across restarts (default `/home/`). |

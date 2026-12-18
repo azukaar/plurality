@@ -179,6 +179,28 @@ The same pattern applies to `audio_speech` and `audio_transcription`. The Go sid
 
 Embedding entries are filtered out of the picker — they're called only by `search/embeddings.go`.
 
+To use another model (a local one, for example), add its entry and point `data/config.json` at it. `dimension` is the length of the vectors the model returns:
+
+```json
+"embedding": { "model": "local-embed", "dimension": 768, "max_distance": 0.65 }
+```
+
+`max_distance` is optional (default 0.75): hits with a larger cosine distance are dropped as unrelated. What counts as unrelated differs per model.
+
+Changing the model or the dimension empties the semantic index and re-embeds each user's existing messages in the background, the next time that user's data is opened. Keyword search keeps working meanwhile.
+
+## Prompt caching
+
+Providers charge much less for the part of a prompt they have already seen, as long as it is identical from the first byte (tools, then system prompt, then messages). The server keeps that part unchanged from one turn to the next:
+
+- The current time is not in the system prompt. Each user message carries the time it was sent.
+- Text attachments, pastes and tool results up to 50 KB stay in context until eco mode compacts the conversation. Larger ones, and all documents, are never in context: the model gets a placeholder and reads them with `conversation_attachments`, `read_document` or `search_document`.
+- Images stay in context until compaction, or until they add up to 16 MB, when the oldest are dropped. If the text model can't see images, the conversation stays on the vision model meanwhile.
+
+OpenAI, Gemini, Fireworks and others cache on their own. Claude only does so on request, so `litellm_proxy.py` adds the cache breakpoints for any model with `claude` in its `litellm_params.model`.
+
+To check that it works, look for `[Cache]` in the server log. It gives the share of each prompt that was read from the cache, for providers that report it.
+
 ## Adding a new model
 
 1. Append an entry under `model_list:` in `server/data/litellm_config.yaml`.

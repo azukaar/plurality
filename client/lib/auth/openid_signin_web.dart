@@ -109,7 +109,7 @@ Future<OpenIDResult> getOpenIDIdToken({
     'response_type': 'code',
     'client_id': clientId,
     'redirect_uri': redirectUri,
-    'scope': 'openid email profile',
+    'scope': openIDScopes(issuerInfo.metadata.scopesSupported).join(' '),
     'state': state,
     'nonce': nonce,
     'code_challenge': _codeChallenge(verifier),
@@ -180,6 +180,7 @@ Future<OpenIDResult?> completeOpenIDRedirect({
   return (
     idToken: null,
     accessToken: null,
+    refreshToken: null,
     code: code,
     codeVerifier: verifier,
     redirectUri: redirectUri,

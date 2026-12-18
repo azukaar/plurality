@@ -8,6 +8,35 @@ import (
 	"github.com/azukaar/plurality/src/docsupport"
 )
 
+// MaxInlineAttachmentBytes decides where an attachment lives. Up to this size
+// it is sent in full, and stays until compaction. Above it, the model only ever
+// sees a placeholder and reads the content through tools. Nothing moves from one
+// side to the other as the conversation ages: rewriting an old message would
+// invalidate the provider's prompt cache from that message on.
+const MaxInlineAttachmentBytes = 50 * 1024
+
+// EcoCheckpointToolName marks the two messages of an eco-mode checkpoint (see
+// db/checkpoints.go).
+const EcoCheckpointToolName = "eco_checkpoint"
+
+// IsCheckpointMessage reports whether the given message represents one half
+// of an eco checkpoint pair. The assistant half carries a single tool call
+// whose function name is EcoCheckpointToolName; the tool half carries that
+// name in msg.Name.
+func IsCheckpointMessage(msg Message) bool {
+	if msg.Role == "tool" && msg.Name == EcoCheckpointToolName {
+		return true
+	}
+	if msg.Role == "assistant" {
+		for _, tc := range msg.ToolCalls {
+			if tc.Function.Name == EcoCheckpointToolName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // AttachmentMeta holds lightweight metadata about a single attachment
 // extracted from conversation messages.
 type AttachmentMeta struct {
@@ -34,6 +63,9 @@ type FileSizeFunc func(urlPath string) int64
 // BuildAttachmentIndex scans conversation messages and builds an index of all
 // non-text attachments. fileSizeFn is called for internal-URL attachments to
 // get their on-disk size; pass nil if file-backed attachments are not expected.
+//
+// IDs are positional, so always pass the full history: an index built from a
+// slice of it would give the same attachment another ID.
 func BuildAttachmentIndex(messages []Message, fileSizeFn FileSizeFunc) AttachmentIndex {
 	index := AttachmentIndex{
 		Items:      []AttachmentMeta{},
@@ -46,6 +78,11 @@ func BuildAttachmentIndex(messages []Message, fileSizeFn FileSizeFunc) Attachmen
 		// Skip conversation_attachments tool results — they are ephemeral
 		// retrievals, not original attachments. Indexing them would duplicate data.
 		if msg.Role == "tool" && msg.Name == "conversation_attachments" {
+			continue
+		}
+		// The checkpoint moves at each compaction; counting it would renumber
+		// every attachment after it.
+		if msg.Role == "system" || IsCheckpointMessage(msg) {
 			continue
 		}
 

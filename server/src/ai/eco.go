@@ -77,12 +77,16 @@ func lastAssistantPromptTokens(messages []utils.Message) int {
 // splitting).
 //
 // Algorithm (walking forward from oldest):
+//   - Only messages after the existing checkpoint count: the ones before it
+//     are no longer sent, whatever their recorded PromptTokens say.
 //   - targetDrop = lastPromptTokens − targetTokens. This is how many
 //     cumulative tokens we want to shave off the head.
 //   - PromptTokens on an assistant message is already cumulative — it's
 //     the size of the prompt at the moment that assistant spoke, i.e.
-//     system + all preceding messages.
-//   - The first assistant whose PromptTokens ≥ targetDrop is the one
+//     system + all preceding messages. We add up the growth from one
+//     assistant to the next rather than reading it directly, because the
+//     count falls back each time a compaction lands.
+//   - The first assistant for which that sum ≥ targetDrop is the one
 //     whose turn pushed the running total past the threshold. Compact
 //     through the end of that assistant's turn; cutoff is the next
 //     message (typically the next user turn, after any trailing tool
@@ -114,9 +118,10 @@ func findCutoffIndex(messages []utils.Message, lastPromptTokens, targetTokens in
 		minCutoff = 1
 	}
 
-	// Walk from oldest forward. PromptTokens is cumulative, so the first
-	// assistant with PT ≥ targetDrop is where we've crossed.
+	// Walk from oldest forward until the messages passed since the checkpoint
+	// add up to targetDrop.
 	crossingAsst := -1
+	dropped, prevTokens := 0, 0
 	for i, m := range messages {
 		if i >= lastAsstIdx {
 			break
@@ -124,7 +129,11 @@ func findCutoffIndex(messages []utils.Message, lastPromptTokens, targetTokens in
 		if m.Role != "assistant" || m.PromptTokens <= 0 {
 			continue
 		}
-		if m.PromptTokens >= targetDrop {
+		if i >= minCutoff-1 && m.PromptTokens > prevTokens {
+			dropped += m.PromptTokens - prevTokens
+		}
+		prevTokens = m.PromptTokens
+		if i >= minCutoff-1 && dropped >= targetDrop {
 			crossingAsst = i
 			break
 		}
@@ -135,7 +144,7 @@ func findCutoffIndex(messages []utils.Message, lastPromptTokens, targetTokens in
 	// drop. If there is no such assistant (only the final asst exists),
 	// no compaction is possible.
 	if crossingAsst < 0 {
-		for i := lastAsstIdx - 1; i >= 0; i-- {
+		for i := lastAsstIdx - 1; i >= minCutoff-1; i-- {
 			if messages[i].Role == "assistant" && messages[i].PromptTokens > 0 {
 				crossingAsst = i
 				break
@@ -350,7 +359,10 @@ func runEcoSummary(ctx context.Context, conversationID string) {
 		return
 	}
 
-	excerpt := renderMessagesForSummary(conv.Messages[startIdx:cutoff])
+	// Summarise what the LLM was shown: placeholders carry the attachment IDs
+	// it needs to read the content again, and keep huge files out of the summary.
+	shown := applyAttachmentPolicy(conv.Messages, true)
+	excerpt := renderMessagesForSummary(shown[startIdx:cutoff])
 	var input string
 	if priorSummary != "" {
 		input = "PRIOR CHECKPOINT:\n" + priorSummary + "\n\nNEW MESSAGES:\n" + excerpt

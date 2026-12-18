@@ -715,6 +715,7 @@ func pauseForWait(ctx context.Context, ar *ActiveRequest, conv *utils.Conversati
 	resumeBody, _ := json.Marshal(map[string]interface{}{
 		"completed":       true,
 		"elapsed_seconds": seconds,
+		"time":            time.Now().Format(messageTimeLayout),
 		"status":          "Timer is done. Continue with your task.",
 	})
 

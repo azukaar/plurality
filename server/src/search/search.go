@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -199,24 +200,27 @@ func truncate(s string, max int) string {
 // EmbedAndStore generates an embedding for the given text and stores it.
 // Intended to be called asynchronously after a message is saved.
 func EmbedAndStore(db *sql.DB, liteLLMBaseURL string, sourceType string, sourceID string, text string) {
-	if liteLLMBaseURL == "" || text == "" {
-		return
+	if err := embedAndStore(db, liteLLMBaseURL, sourceType, sourceID, text); err != nil {
+		utils.Debug("[Search] Failed to embed %s/%s: %v", sourceType, sourceID, err)
 	}
+}
 
+func embedAndStore(db *sql.DB, liteLLMBaseURL string, sourceType string, sourceID string, text string) error {
 	// Skip very short messages (greetings, "ok", etc.)
-	if len(text) < 3 {
-		return
+	if liteLLMBaseURL == "" || len(text) < 3 {
+		return nil
 	}
 
+	// Limits are in tokens and differ per model, so a refused text is retried
+	// with half as many characters: its beginning is enough to find it again.
 	vec, err := GenerateEmbedding(liteLLMBaseURL, truncate(text, 8000))
+	for max := 4000; errors.Is(err, errInputRejected) && max >= 1000; max /= 2 {
+		vec, err = GenerateEmbedding(liteLLMBaseURL, truncate(text, max))
+	}
 	if err != nil {
-		utils.Debug("[Search] Failed to generate embedding for %s/%s: %v", sourceType, sourceID, err)
-		return
+		return err
 	}
-
-	if err := StoreEmbedding(db, sourceType, sourceID, vec); err != nil {
-		utils.Debug("[Search] Failed to store embedding for %s/%s: %v", sourceType, sourceID, err)
-	}
+	return StoreEmbedding(db, sourceType, sourceID, vec)
 }
 
 // EmbedMessage is a convenience wrapper for embedding a conversation message.

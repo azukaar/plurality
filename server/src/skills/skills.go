@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -212,6 +213,7 @@ func Names(userID string) []string {
 	for _, s := range merged {
 		out = append(out, s.Name)
 	}
+	sort.Strings(out) // listed in the system prompt, which must not vary
 	return out
 }
 

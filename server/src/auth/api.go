@@ -21,6 +21,9 @@ func Init() {
 	if err := LoadUsers(); err != nil {
 		utils.Fatal("[Auth] load users failed", err)
 	}
+	if err := loadOpenIDSessions(); err != nil {
+		utils.Fatal("[Auth] load OpenID sessions failed", err)
+	}
 	SeedAdminFromEnv()
 	utils.Log("[Auth] %d local user(s) loaded; OpenID enabled=%v", len(ListUsernames()), OpenIDEnabled())
 }
@@ -65,10 +68,12 @@ func HandleMe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// HandleLogout is a no-op for stateless JWTs. Kept so the client has a
-// canonical endpoint to call on logout (and to leave room for future
-// revocation lists).
+// HandleLogout ends an OpenID session, which retires its token. A local login's
+// JWT is stateless, so for those this stays a no-op the client can call.
 func HandleLogout(w http.ResponseWriter, r *http.Request) {
+	if sid, _ := r.Context().Value("sessionID").(string); sid != "" {
+		endOpenIDSession(sid)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

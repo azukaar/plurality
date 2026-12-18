@@ -197,6 +197,9 @@ func (sp *StreamProcessor) ProcessStandardStream(ctx context.Context, response i
 		}
 		if chunk.Usage.PromptTokens > 0 {
 			sp.request.PromptTokens = chunk.Usage.PromptTokens
+			cached := chunk.Usage.PromptTokensDetails.CachedTokens
+			utils.Log("[Cache] conv %s: %d of %d prompt tokens read from cache (%d%%)",
+				sp.request.ConversationID, cached, chunk.Usage.PromptTokens, cached*100/chunk.Usage.PromptTokens)
 		}
 		if chunk.Usage.ResponseCost > 0 {
 			sp.request.ResponseCost = chunk.Usage.ResponseCost

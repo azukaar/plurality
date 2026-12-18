@@ -84,6 +84,11 @@ type AIChunk struct {
 		CompletionTokens int     `json:"completion_tokens"`
 		PromptTokens     int     `json:"prompt_tokens"`
 		ResponseCost     float64 `json:"response_cost,omitempty"`
+		// PromptTokensDetails says how much of the prompt the provider read
+		// from its cache, for the providers that report it.
+		PromptTokensDetails struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
 	} `json:"usage,omitempty"`
 	Choices []struct {
 		Text  string `json:"text"`

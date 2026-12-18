@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/azukaar/plurality/src/utils"
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -63,6 +64,10 @@ func HandleOIDCExchange(w http.ResponseWriter, r *http.Request) {
 		Code         string `json:"code"`
 		CodeVerifier string `json:"code_verifier"`
 		RedirectURI  string `json:"redirect_uri"`
+		// RefreshToken accompanies a native client's id_token: that client
+		// redeemed the code itself, so it is the one holding the provider's
+		// refresh token, and hands it over for the server to re-check with.
+		RefreshToken string `json:"refresh_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
@@ -75,25 +80,31 @@ func HandleOIDCExchange(w http.ResponseWriter, r *http.Request) {
 	// Authorization Code + PKCE exchange here. Native clients still send the
 	// id_token they obtained via the loopback flow.
 	if req.Code != "" {
-		idTok, accTok, status, err := exchangeAuthCode(
+		tok, status, err := exchangeAuthCode(
 			r.Context(), rt, req.Code, req.CodeVerifier, req.RedirectURI)
 		if err != nil {
 			http.Error(w, err.Error(), status)
 			return
 		}
-		req.IDToken = idTok
-		req.AccessToken = accTok
+		req.IDToken, _ = tok.Extra("id_token").(string)
+		req.AccessToken = tok.AccessToken
+		req.RefreshToken = tok.RefreshToken
 	}
 	if req.IDToken == "" {
 		http.Error(w, "id_token or code required", http.StatusBadRequest)
 		return
 	}
-	username, status, err := exchangeIDTokenForUsername(r.Context(), rt, req.IDToken, req.AccessToken)
+	username, subject, status, err := exchangeIDTokenForUsername(r.Context(), rt, req.IDToken, req.AccessToken)
 	if err != nil {
 		http.Error(w, err.Error(), status)
 		return
 	}
-	jwtTok, err := IssueToken(username)
+	sid, err := startOpenIDSession(username, subject, req.RefreshToken)
+	if err != nil {
+		http.Error(w, "session start failed", http.StatusInternalServerError)
+		return
+	}
+	jwtTok, err := issueToken(username, sid)
 	if err != nil {
 		http.Error(w, "token issue failed", http.StatusInternalServerError)
 		return
@@ -106,34 +117,91 @@ func HandleOIDCExchange(w http.ResponseWriter, r *http.Request) {
 // exchange against the provider's token endpoint, on behalf of a web client
 // that cannot do it in-browser. The client is public (no secret) — PKCE's
 // code_verifier authenticates the request. Returns the raw id_token and access
-// token from the provider's response.
-func exchangeAuthCode(ctx context.Context, rt *oidcRuntime, code, verifier, redirectURI string) (string, string, int, error) {
+// token from the provider's response — it carries the id_token, the access
+// token and, when the client asked for offline_access, the refresh token.
+func exchangeAuthCode(ctx context.Context, rt *oidcRuntime, code, verifier, redirectURI string) (*oauth2.Token, int, error) {
 	if rt.provider == nil {
-		return "", "", http.StatusServiceUnavailable, errors.New("OpenID provider unavailable")
+		return nil, http.StatusServiceUnavailable, errors.New("OpenID provider unavailable")
 	}
 	if verifier == "" || redirectURI == "" {
-		return "", "", http.StatusBadRequest, errors.New("code_verifier and redirect_uri are required for the code flow")
+		return nil, http.StatusBadRequest, errors.New("code_verifier and redirect_uri are required for the code flow")
 	}
-	c := GetConfig().OpenID
-	// Public client: send client_id in the request body (AuthStyleInParams) and
-	// no client secret.
-	endpoint := rt.provider.Endpoint()
-	endpoint.AuthStyle = oauth2.AuthStyleInParams
-	conf := oauth2.Config{
-		ClientID:    c.ClientID,
-		Endpoint:    endpoint,
-		RedirectURL: redirectURI,
-		Scopes:      []string{"openid", "email", "profile"},
-	}
+	conf := rt.oauthConfig()
+	conf.RedirectURL = redirectURI
 	tok, err := conf.Exchange(ctx, code, oauth2.SetAuthURLParam("code_verifier", verifier))
 	if err != nil {
-		return "", "", http.StatusBadGateway, errors.New("authorization code exchange failed: " + err.Error())
+		return nil, http.StatusBadGateway, errors.New("authorization code exchange failed: " + err.Error())
 	}
-	rawID, _ := tok.Extra("id_token").(string)
-	if rawID == "" {
-		return "", "", http.StatusBadGateway, errors.New("token response did not include an id_token")
+	if rawID, _ := tok.Extra("id_token").(string); rawID == "" {
+		return nil, http.StatusBadGateway, errors.New("token response did not include an id_token")
 	}
-	return rawID, tok.AccessToken, http.StatusOK, nil
+	return tok, http.StatusOK, nil
+}
+
+// oauthConfig describes the public client: client_id in the request body
+// (AuthStyleInParams) and no client secret.
+func (rt *oidcRuntime) oauthConfig() oauth2.Config {
+	endpoint := rt.provider.Endpoint()
+	endpoint.AuthStyle = oauth2.AuthStyleInParams
+	return oauth2.Config{
+		ClientID: GetConfig().OpenID.ClientID,
+		Endpoint: endpoint,
+		Scopes:   []string{"openid", "email", "profile"},
+	}
+}
+
+// errGrantRefused is recheck's verdict that the provider no longer stands
+// behind a sign-in. Nothing else it returns means that.
+var errGrantRefused = errors.New("openid grant refused")
+
+const oidcRecheckTimeout = 10 * time.Second
+
+// recheck redeems a session's refresh token, returning the token to keep for
+// next time (a new one when the provider rotates, the same one otherwise).
+// Only invalid_grant — or a grant that turns out to belong to a different
+// subject — is a refusal; an outage or any other error is not.
+//
+// It deliberately runs on its own context rather than the request's: a provider
+// that rotates has retired the old token the moment it answers, so a caller
+// hanging up mid-redeem must not cost the session the new one.
+func (rt *oidcRuntime) recheck(refreshToken, subject string) (string, error) {
+	if rt.provider == nil {
+		return "", errors.New("OpenID provider unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), oidcRecheckTimeout)
+	defer cancel()
+	conf := rt.oauthConfig()
+	tok, err := conf.TokenSource(ctx, &oauth2.Token{RefreshToken: refreshToken}).Token()
+	if err != nil {
+		var re *oauth2.RetrieveError
+		if errors.As(err, &re) && re.ErrorCode == "invalid_grant" {
+			return "", errGrantRefused
+		}
+		return "", err
+	}
+	if subject != "" && rt.grantSubject(ctx, tok, subject) != subject {
+		return "", errGrantRefused
+	}
+	if tok.RefreshToken == "" {
+		return refreshToken, nil
+	}
+	return tok.RefreshToken, nil
+}
+
+// grantSubject names who a refreshed token belongs to: from the new id_token
+// when the provider sends one, else from userinfo. When neither can be had it
+// returns want, so that not knowing never reads as a mismatch.
+func (rt *oidcRuntime) grantSubject(ctx context.Context, tok *oauth2.Token, want string) string {
+	if rawID, _ := tok.Extra("id_token").(string); rawID != "" {
+		if idTok, err := rt.verifier.Verify(ctx, rawID); err == nil {
+			return idTok.Subject
+		}
+		return want
+	}
+	if ui, err := rt.provider.UserInfo(ctx, oauth2.StaticTokenSource(tok)); err == nil && ui.Subject != "" {
+		return ui.Subject
+	}
+	return want
 }
 
 // oidcClaims holds the subset of ID-token claims we care about. Providers
@@ -164,34 +232,34 @@ func (c oidcClaims) userName() string {
 }
 
 // exchangeIDTokenForUsername verifies the ID token, runs the allowlist check,
-// and returns the canonical username. On failure it returns an HTTP status
+// and returns the canonical username and the provider's subject. On failure it returns an HTTP status
 // suitable for surfacing to the client.
 //
 // Some providers (e.g. Ory/Hydra) return only "sub" in the ID token and expose
 // email/profile at the userinfo endpoint. When the verified ID token has no
 // email and an access token is supplied, we fetch userinfo to fill the gaps,
 // binding the result to the ID token via the "sub" claim.
-func exchangeIDTokenForUsername(ctx context.Context, rt *oidcRuntime, rawID, accessToken string) (string, int, error) {
+func exchangeIDTokenForUsername(ctx context.Context, rt *oidcRuntime, rawID, accessToken string) (string, string, int, error) {
 	idTok, err := rt.verifier.Verify(ctx, rawID)
 	if err != nil {
-		return "", http.StatusUnauthorized, errors.New("id_token verify failed: " + err.Error())
+		return "", "", http.StatusUnauthorized, errors.New("id_token verify failed: " + err.Error())
 	}
 	var claims oidcClaims
 	if err := idTok.Claims(&claims); err != nil {
-		return "", http.StatusBadRequest, errors.New("claims parse failed")
+		return "", "", http.StatusBadRequest, errors.New("claims parse failed")
 	}
 
 	// Fall back to userinfo when the ID token didn't carry an email.
 	if claims.Email == "" && accessToken != "" && rt.provider != nil {
 		ui, err := rt.provider.UserInfo(ctx, oauth2.StaticTokenSource(&oauth2.Token{AccessToken: accessToken}))
 		if err != nil {
-			return "", http.StatusBadGateway, errors.New("userinfo lookup failed: " + err.Error())
+			return "", "", http.StatusBadGateway, errors.New("userinfo lookup failed: " + err.Error())
 		}
 		// Security: the userinfo response must describe the same subject as the
 		// verified ID token, otherwise a mismatched access token could inject a
 		// different identity.
 		if claims.Sub != "" && ui.Subject != "" && ui.Subject != claims.Sub {
-			return "", http.StatusUnauthorized, errors.New("userinfo subject mismatch")
+			return "", "", http.StatusUnauthorized, errors.New("userinfo subject mismatch")
 		}
 		var uiClaims oidcClaims
 		if err := ui.Claims(&uiClaims); err == nil {
@@ -205,13 +273,13 @@ func exchangeIDTokenForUsername(ctx context.Context, rt *oidcRuntime, rawID, acc
 
 	username := claims.userName()
 	if username == "" {
-		return "", http.StatusBadRequest, errors.New("provider did not return email or username")
+		return "", "", http.StatusBadRequest, errors.New("provider did not return email or username")
 	}
 	if !AllowlistMatch(claims.Email, claims.names()...) {
 		utils.Log("[Auth] OIDC: user (email=%s, username=%s, nickname=%s) rejected by allowlist", claims.Email, claims.Username, claims.Nickname)
-		return "", http.StatusForbidden, errors.New("Access denied: user not in allowlist")
+		return "", "", http.StatusForbidden, errors.New("Access denied: user not in allowlist")
 	}
-	return sanitizeUsername(username), http.StatusOK, nil
+	return sanitizeUsername(username), claims.Sub, http.StatusOK, nil
 }
 
 // firstNonEmpty returns the first trimmed-non-empty string, or "".
